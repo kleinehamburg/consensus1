@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Consensus Canvas</title>
+    <style>
+        /* 基础重置 */
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #f0f0f0; /* 背景设为浅灰，以突显白色画布 */
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+        }
+
+        /* 画布容器，保持 16:9 */
+        #canvas-container {
+            position: relative;
+            background-color: white;
+            box-shadow: 0 0 20px rgba(0,0,0,0.1);
+            /* 初始尺寸，JS会控制其自适应 */
+            width: 100vw; 
+            height: 56.25vw; /* 16:9 Aspect Ratio */
+            max-height: 100vh;
+            max-width: 177.78vh; /* 16:9 Aspect Ratio */
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* UI 交互提示框 */
+        #ui-overlay {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 280px;
+            padding: 15px;
+            background-color: rgba(0, 0, 0, 0.3); /* 30% 透明度黑色背景 */
+            color: white;
+            border-radius: 8px;
+            backdrop-filter: blur(5px); /* 毛玻璃效果，增加可读性 */
+            transition: opacity 0.3s;
+            z-index: 10;
+        }
+
+        h1 {
+            font-size: 16px;
+            margin: 0 0 10px 0;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            border-bottom: 1px solid rgba(255,255,255,0.3);
+            padding-bottom: 5px;
+        }
+
+        p {
+            font-size: 14px;
+            margin: 0 0 15px 0;
+            line-height: 1.4;
+        }
+
+        #voice-btn {
+            width: 100%;
+            padding: 10px;
+            border: none;
+            border-radius: 4px;
+            background-color: rgba(255, 255, 255, 0.9);
+            color: #333;
+            font-weight: bold;
+            cursor: pointer;
+            font-size: 14px;
+            transition: background 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+
+        #voice-btn:hover {
+            background-color: white;
+        }
+
+        #voice-btn:disabled {
+            background-color: rgba(255, 255, 255, 0.4);
+            cursor: not-allowed;
+        }
+
+        /* 录音时的动画效果 */
+        .recording {
+            animation: pulse 1.5s infinite;
+            background-color: #ff4d4d !important;
+            color: white !important;
+        }
+
+        @keyframes pulse {
+            0% { box-shadow: 0 0 0 0 rgba(255, 77, 77, 0.7); }
+            70% { box-shadow: 0 0 0 10px rgba(255, 77, 77, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(255, 77, 77, 0); }
+        }
+
+        /* 状态信息 */
+        #status-msg {
+            margin-top: 10px;
+            font-size: 12px;
+            font-style: italic;
+            text-align: center;
+            min-height: 1.2em;
+        }
+
+        /* 移动端优化 */
+        @media (max-width: 600px) {
+            #ui-overlay {
+                width: 200px;
+                bottom: 10px;
+                right: 10px;
+            }
+            h1 { font-size: 14px; }
+            p { font-size: 12px; }
+        }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container">
+        <canvas id="artCanvas"></canvas>
+        
+        <!-- UI 交互层 -->
+        <div id="ui-overlay">
+            <h1>Consensus Canvas</h1>
+            <p id="instruction-text">点击并说出颜色的名称。<br><span style="font-size:12px; opacity:0.8;">Click and say a color name.</span></p>
+            
+            <button id="voice-btn">
+                <span id="btn-icon">🎤</span> 
+                <span id="btn-text">开始输入 / Start</span>
+            </button>
+            
+            <div id="status-msg"></div>
+        </div>
+    </div>
+
+    <script>
+        /**
+         * 1. 初始化设置
+         */
+        const GRID_W = 160;
+        const GRID_H = 90;
+        const CELL_SIZE = 10; // 逻辑尺寸，渲染时会缩放
+        const MAX_BLOCK_SIZE = 10;
+        const MIN_BLOCK_SIZE = 1;
+
+        const canvas = document.getElementById('artCanvas');
+        const ctx = canvas.getContext('2d');
+        const container = document.getElementById('canvas-container');
+        const voiceBtn = document.getElementById('voice-btn');
+        const statusMsg = document.getElementById('status-msg');
+        const instructionText = document.getElementById('instruction-text');
+
+        // 初始化网格数据：0 = 空白, 1 = 已填充
+        // 在真实应用中，这个数据应该来自服务器
+        let grid = new Array(GRID_W).fill(0).map(() => new Array(GRID_H).fill(null));
+        let totalCells = GRID_W * GRID_H;
+        let filledCells = 0;
+
+        /**
+         * 2. 颜色处理逻辑
+         * 定义基础色，并支持解析 "深/Light" 等前缀
+         */
+        const baseColors = {
+            // 基础色 - 中文
+            "红": "#FF0000", "橙": "#FFA500", "黄": "#FFFF00", "绿": "#008000", 
+            "青": "#00FFFF", "蓝": "#0000FF", "紫": "#800080", "粉": "#FFC0CB", 
+            "黑": "#000000", "灰": "#808080", "褐": "#A52A2A", "棕": "#A52A2A",
+            // English
+            "red": "#FF0000", "orange": "#FFA500", "yellow": "#FFFF00", "green": "#008000",
+            "cyan": "#00FFFF", "blue": "#0000FF", "purple": "#800080", "pink": "#FFC0CB",
+            "black": "#000000", "gray": "#808080", "grey": "#808080", "brown": "#A52A2A", "violet": "#EE82EE"
+        };
+
+        // 辅助函数：调整颜色亮度
+        function adjustBrightness(hex, percent) {
+            // 简单的亮度调整算法
+            let r = parseInt(hex.substring(1, 3), 16);
+            let g = parseInt(hex.substring(3, 5), 16);
+            let b = parseInt(hex.substring(5, 7), 16);
+
+            r = parseInt(r * (100 + percent) / 100);
+            g = parseInt(g * (100 + percent) / 100);
+            b = parseInt(b * (100 + percent) / 100);
+
+            r = (r < 255) ? r : 255;
+            g = (g < 255) ? g : 255;
+            b = (b < 255) ? b : 255;
+
+            const rr = ((r.toString(16).length === 1) ? "0" + r.toString(16) : r.toString(16));
+            const gg = ((g.toString(16).length === 1) ? "0" + g.toString(16) : g.toString(16));
+            const bb = ((b.toString(16).length === 1) ? "0" + b.toString(16) : b.toString(16));
+
+            return "#" + rr + gg + bb;
+        }
+
+        function parseColor(transcript) {
+            const text = transcript.toLowerCase();
+            let colorHex = null;
+            let modifier = 0; // 0 = normal, 1 = light, -1 = dark
+
+            // 检测修饰词
+            if (text.includes("深") || text.includes("暗") || text.includes("dark") || text.includes("deep")) {
+                modifier = -40; // 变暗 40%
+            } else if (text.includes("浅") || text.includes("淡") || text.includes("亮") || text.includes("light") || text.includes("pale")) {
+                modifier = 40; // 变亮 40%
+            }
+
+            // 匹配基础色
+            for (let key in baseColors) {
+                if (text.includes(key)) {
+                    colorHex = baseColors[key];
+                    break;
+                }
+            }
+
+            if (colorHex) {
+                if (modifier !== 0) {
+                    return adjustBrightness(colorHex, modifier);
+                }
+                return colorHex;
+            }
+            return null;
+        }
+
+        /**
+         * 3. 核心画布逻辑
+         */
+        
+        // 设置 Canvas 分辨率
+        function resizeCanvas() {
+            // 使用逻辑分辨率
+            canvas.width = GRID_W * CELL_SIZE; 
+            canvas.height = GRID_H * CELL_SIZE;
+            redraw();
+        }
+
+        // 随机游走算法生成色块
+        function generateBlock(color) {
+            if (filledCells >= totalCells) return false;
+
+            // 1. 找到所有空闲点
+            let emptySpots = [];
+            for(let x=0; x<GRID_W; x++) {
+                for(let y=0; y<GRID_H; y++) {
+                    if (grid[x][y] === null) emptySpots.push({x, y});
+                }
+            }
+
+            if (emptySpots.length === 0) return false;
+
+            // 2. 随机选择起点
+            let start = emptySpots[Math.floor(Math.random() * emptySpots.length)];
+            let blockSize = Math.floor(Math.random() * (MAX_BLOCK_SIZE - MIN_BLOCK_SIZE + 1)) + MIN_BLOCK_SIZE;
+            
+            let currentBlock = [{x: start.x, y: start.y}];
+            grid[start.x][start.y] = color;
+            filledCells++;
+
+            // 3. 扩张色块
+            let attempts = 0;
+            while (currentBlock.length < blockSize && attempts < 50) {
+                let base = currentBlock[Math.floor(Math.random() * currentBlock.length)];
+                let neighbors = [
+                    {x: base.x+1, y: base.y}, {x: base.x-1, y: base.y},
+                    {x: base.x, y: base.y+1}, {x: base.x, y: base.y-1}
+                ];
+                
+                // 筛选合法的邻居
+                let validNeighbors = neighbors.filter(n => 
+                    n.x >= 0 && n.x < GRID_W && 
+                    n.y >= 0 && n.y < GRID_H && 
+                    grid[n.x][n.y] === null
+                );
+
+                if (validNeighbors.length > 0) {
+                    let next = validNeighbors[Math.floor(Math.random() * validNeighbors.length)];
+                    grid[next.x][next.y] = color;
+                    currentBlock.push(next);
+                    filledCells++;
+                }
+                attempts++;
+            }
+            
+            redraw();
+            checkCompletion();
+            return true;
+        }
+
+        function redraw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            // 背景设为白色 (如果没填满)
+            ctx.fillStyle = "white";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            for(let x=0; x<GRID_W; x++) {
+                for(let y=0; y<GRID_H; y++) {
+                    if (grid[x][y]) {
+                        ctx.fillStyle = grid[x][y];
+                        ctx.fillRect(x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+                    }
+                }
+            }
+        }
+
+        function checkCompletion() {
+            if (filledCells >= totalCells) {
+                instructionText.innerHTML = "Consensus Canvas Completed.<br>画布已填满，创作完成。";
+                voiceBtn.disabled = true;
+                voiceBtn.innerHTML = "Finished / 完成";
+            }
+        }
+
+        /**
+         * 4. 语音识别逻辑 (Web Speech API)
+         */
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let recognition;
+
+        if (SpeechRecognition) {
+            recognition = new SpeechRecognition();
+            recognition.continuous = false;
+            recognition.lang = 'zh-CN'; // 默认中文，但也支持识别简单的英文单词
+            recognition.interimResults = false;
+            recognition.maxAlternatives = 1;
+
+            recognition.onstart = function() {
+                statusMsg.textContent = "正在聆听... / Listening...";
+                voiceBtn.classList.add('recording');
+            };
+
+            recognition.onend = function() {
+                voiceBtn.classList.remove('recording');
+                if (statusMsg.textContent === "正在聆听... / Listening...") {
+                     statusMsg.textContent = "未检测到声音 / No sound detected";
+                }
+            };
+
+            recognition.onresult = function(event) {
+                const transcript = event.results[0][0].transcript;
+                statusMsg.textContent = `识别到: "${transcript}"`;
+                
+                const color = parseColor(transcript);
+                
+                if (color) {
+                    // 执行绘图
+                    generateBlock(color);
+                    // 标记用户已参与
+                    markUserAsParticipated();
+                    // 更新UI
+                    instructionText.innerHTML = "谢谢你的贡献，一人只有一次机会。<br><span style='font-size:12px'>Thanks for your contribution. One chance only.</span>";
+                    voiceBtn.disabled = true;
+                    voiceBtn.innerHTML = "已贡献 / Contributed";
+                } else {
+                    statusMsg.innerHTML = `无法识别颜色 "${transcript}"，请重试。<br>Unknown color, try again.`;
+                }
+            };
+
+            recognition.onerror = function(event) {
+                statusMsg.textContent = "识别错误 / Error: " + event.error;
+                voiceBtn.classList.remove('recording');
+            };
+
+        } else {
+            voiceBtn.disabled = true;
+            statusMsg.textContent = "您的浏览器不支持语音输入 (需要 Chrome/Edge)。";
+        }
+
+        /**
+         * 5. 用户状态管理 (Local Storage 模拟)
+         */
+        function checkUserStatus() {
+            if (localStorage.getItem('consensus_canvas_participated') === 'true') {
+                voiceBtn.disabled = true;
+                voiceBtn.innerHTML = "已贡献 / Contributed";
+                instructionText.innerHTML = "谢谢你的贡献，一人只有一次机会。<br><span style='font-size:12px'>Thanks for your contribution. One chance only.</span>";
+                return false;
+            }
+            return true;
+        }
+
+        function markUserAsParticipated() {
+            localStorage.setItem('consensus_canvas_participated', 'true');
+        }
+
+        voiceBtn.addEventListener('click', () => {
+            if (checkUserStatus()) {
+                recognition.start();
+            }
+        });
+
+        // 为了演示效果，我们在初始化时预先随机填充一些色块，
+        // 模拟其他参与者已经做出的贡献。
+        function simulateOtherUsers() {
+            const randomColors = ["#FF0000", "#0000FF", "#008000", "#FFA500", "#800080", "#00FFFF"];
+            // 模拟填充 5% 的区域
+            for (let i = 0; i < 300; i++) {
+                const c = randomColors[Math.floor(Math.random() * randomColors.length)];
+                generateBlock(c);
+            }
+        }
+
+        /**
+         * 启动
+         */
+        window.addEventListener('resize', resizeCanvas);
+        window.addEventListener('load', () => {
+            resizeCanvas();
+            checkUserStatus(); // 检查是否已贡献
+            simulateOtherUsers(); // 仅演示用：模拟既有数据
+        });
+
+    </script>
+</body>
+</html>
